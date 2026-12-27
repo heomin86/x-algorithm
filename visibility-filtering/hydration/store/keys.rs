@@ -34,8 +34,7 @@ fn lists_countries(control: &ConversationControl) -> bool {
 
 impl Store<'_> {
     fn tweet_features(&self, row: &RequestRow) -> Option<&TweetFeatures> {
-        self.request_fetcher::<source::TesTweetForVisibility>()
-            .get(row.tweet_id?.0)
+        self.tweet_features_by_id(row.tweet_id?.0)
     }
 
     fn article_media_needed(&self, row: &RequestRow, tweet: &TweetFeatures) -> bool {
@@ -59,7 +58,7 @@ impl Store<'_> {
                             SafetyLabelType::GORE_AND_VIOLENCE_HIGH_PRECISION,
                         ]
                         .iter()
-                        .any(|label| map.labels.contains_key(&label.0))
+                        .any(|&label| map.has_label(label))
                     }) =>
                 {
                     return true;

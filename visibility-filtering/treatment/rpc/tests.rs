@@ -75,7 +75,7 @@ fn each_evaluation_sends_and_labels_as_vf_counts_it() {
     let policies = LimitedActionsPolicies::default();
     let level = SafetyLevel::TimelineHomeHydration;
     for (evaluation, sent, (class, reason)) in &cases {
-        let state = evaluate_tweets_state(evaluation, level, &policies);
+        let state = evaluate_tweets_state(evaluation, level, Placement::Standalone, &policies);
         assert_eq!(state.as_ref(), *sent, "{evaluation:?}");
         assert_eq!(
             state.map_or_else(|| label(Class::Failed, NONE), |state| state_label(&state)),
@@ -127,7 +127,8 @@ fn every_evaluation_arm_obeys_each_rpcs_failure_and_projection_contract() {
     }
 
     for evaluation in &evaluations {
-        let outcome = evaluate_tweets_outcome(Some(evaluation), level, &policies);
+        let outcome =
+            evaluate_tweets_outcome(Some(evaluation), level, Placement::Standalone, &policies);
         let expects_thrift = matches!(
             evaluation,
             Evaluation::Complete { .. } | Evaluation::NotFound(_) | Evaluation::Deleted(_)
@@ -148,7 +149,6 @@ fn every_evaluation_arm_obeys_each_rpcs_failure_and_projection_contract() {
             placement: Placement::Standalone,
             source_tweet_id: None,
             evaluation: evaluation.clone(),
-            safety_labels: None,
             quote_pass: None,
         });
         assert!(
@@ -223,64 +223,117 @@ fn every_evaluation_arm_obeys_each_rpcs_failure_and_projection_contract() {
     ));
 }
 
-#[test]
-fn notification_drop_reasons_cover_every_proto_reason_and_wired_rule() {
+fn assert_drop_reason_table<R>(
+    name: &str,
+    table: &[(RuleId, R)],
+    levels: &[SafetyLevel],
+    unique_reasons: bool,
+    outside_table: &[R],
+) where
+    R: Copy + Eq + std::fmt::Debug + TryFrom<i32> + Into<i32>,
+{
     use std::collections::BTreeSet;
-    use strum::VariantArray;
 
     let mut mapped_rules: Vec<RuleId> = Vec::new();
     let mut mapped_reasons: BTreeSet<i32> = BTreeSet::new();
-    for &(id, reason) in &NOTIFICATION_DROP_REASONS {
+    for &(id, reason) in table {
         assert!(
             !mapped_rules.contains(&id),
-            "duplicate RuleId {id:?} in NOTIFICATION_DROP_REASONS"
+            "duplicate RuleId {id:?} in {name}"
         );
         mapped_rules.push(id);
-        assert!(
-            mapped_reasons.insert(reason as i32),
-            "duplicate NotificationDropReason {reason:?} in NOTIFICATION_DROP_REASONS"
-        );
+        let inserted = mapped_reasons.insert(reason.into());
+        if unique_reasons {
+            assert!(inserted, "duplicate drop reason {reason:?} in {name}");
+        }
     }
 
-    let notification_rules: Vec<RuleId> = SafetyLevel::VARIANTS
+    let wired: Vec<RuleId> = levels
         .iter()
-        .filter(|level| {
-            matches!(
-                level,
-                SafetyLevel::NotificationsWriterV2 | SafetyLevel::NotificationsFollow
-            )
-        })
         .flat_map(|level| level.wired_rule_ids())
         .collect();
     for &id in &mapped_rules {
         assert!(
-            notification_rules.contains(&id),
-            "NOTIFICATION_DROP_REASONS maps {id:?}, which no notification level wires"
+            wired.contains(&id),
+            "{name} maps {id:?}, which none of {levels:?} wire"
         );
     }
 
     for raw in 0..=100 {
-        let Ok(reason) = NotificationDropReason::try_from(raw) else {
+        let Ok(reason) = R::try_from(raw) else {
             continue;
         };
         let in_table = mapped_reasons.contains(&raw);
-        match reason {
-            NotificationDropReason::Unspecified
-            | NotificationDropReason::ActorNotFound
-            | NotificationDropReason::PostNotFound => {
-                assert!(
-                    !in_table,
-                    "{reason:?} is handled outside NOTIFICATION_DROP_REASONS"
-                );
-            }
-            NotificationDropReason::ActorSuspended
-            | NotificationDropReason::ActorProtected
-            | NotificationDropReason::RecipientBlocksActor
-            | NotificationDropReason::RecipientMutesActor
-            | NotificationDropReason::MutedKeyword => {
-                assert!(
-                    in_table,
-                    "{reason:?} must be mapped in NOTIFICATION_DROP_REASONS"
+        if outside_table.contains(&reason) {
+            assert!(!in_table, "{reason:?} is handled outside {name}");
+        } else {
+            assert!(in_table, "{reason:?} must be mapped in {name}");
+        }
+    }
+}
+
+#[test]
+fn drop_reason_tables_cover_every_proto_reason_and_wired_rule() {
+    use crate::rules::{LevelSpec, Rpc};
+    use strum::VariantArray;
+
+    let notification_levels: Vec<SafetyLevel> = SafetyLevel::VARIANTS
+        .iter()
+        .copied()
+        .filter(|level| matches!(level.spec(), LevelSpec::Notifications { .. }))
+        .collect();
+    assert!(!notification_levels.is_empty());
+    assert_drop_reason_table(
+        "NOTIFICATION_DROP_REASONS",
+        &NOTIFICATION_DROP_REASONS,
+        &notification_levels,
+        true,
+        &[
+            NotificationDropReason::Unspecified,
+            NotificationDropReason::ActorNotFound,
+            NotificationDropReason::PostNotFound,
+        ],
+    );
+
+    let search_levels: Vec<SafetyLevel> = SafetyLevel::VARIANTS
+        .iter()
+        .copied()
+        .filter(|level| level.is_carried_by(Rpc::FilterSearch))
+        .collect();
+    assert!(!search_levels.is_empty());
+    let search_wired: Vec<RuleId> = search_levels
+        .iter()
+        .flat_map(|level| level.wired_rule_ids())
+        .collect();
+    let search_table: Vec<(RuleId, SearchDropReason)> = RuleId::VARIANTS
+        .iter()
+        .copied()
+        .filter_map(|id| {
+            let reason = search_drop_reason(id);
+            let is_wired = search_wired.contains(&id);
+            assert_eq!(
+                reason.is_some(),
+                is_wired,
+                "search_drop_reason({id:?}) = {reason:?} disagrees with search wiring ({is_wired})"
+            );
+            reason.map(|reason| (id, reason))
+        })
+        .collect();
+    assert_drop_reason_table(
+        "search_drop_reason",
+        &search_table,
+        &search_levels,
+        false,
+        &[],
+    );
+
+    for level in &search_levels {
+        for id in level.wired_rule_ids() {
+            if <&str>::from(id).starts_with("safe_search_") {
+                assert_eq!(
+                    search_drop_reason(id),
+                    Some(SearchDropReason::SafeSearch),
+                    "{id:?} wired on {level:?} must map to SearchDropReason::SafeSearch"
                 );
             }
         }
@@ -306,12 +359,13 @@ fn static_evaluate_tweets_outcomes_match_compact_serialization_byte_for_byte() {
         Evaluation::Deleted(Deletion::BounceDeleted),
     ];
     for evaluation in &evaluations {
-        let state = evaluate_tweets_state(evaluation, level, &policies).unwrap();
+        let state =
+            evaluate_tweets_state(evaluation, level, Placement::Standalone, &policies).unwrap();
         let expected = TweetEvaluationOutcome::ResultStateThriftCompact(
             xai_x_thrift::serialize_compact(&state).unwrap().into(),
         );
         assert_eq!(
-            evaluate_tweets_outcome(Some(evaluation), level, &policies),
+            evaluate_tweets_outcome(Some(evaluation), level, Placement::Standalone, &policies),
             expected,
             "{evaluation:?}"
         );
@@ -324,6 +378,10 @@ fn static_evaluate_tweets_outcomes_match_compact_serialization_byte_for_byte() {
         RerenderReason::AuthorBlocksViewer,
         RerenderReason::AuthorProtected,
         RerenderReason::Unspecified,
+        RerenderReason::Tombstone(TombstoneReason::Unspecified),
+        RerenderReason::Tombstone(TombstoneReason::DeactivatedAuthor),
+        RerenderReason::Tombstone(TombstoneReason::SuspendedAuthor),
+        RerenderReason::Tombstone(TombstoneReason::ProtectedAuthor),
     ] {
         let expected = TweetEvaluationOutcome::ResultStateThriftCompact(
             xai_x_thrift::serialize_compact(&crate::treatment::rerendered_state(reason))
@@ -335,5 +393,60 @@ fn static_evaluate_tweets_outcomes_match_compact_serialization_byte_for_byte() {
             reason,
         };
         assert_eq!(rerendered_outcome(&rerendered), expected, "{reason:?}");
+    }
+
+    let focal = SafetyLevel::ConversationFocalTweet;
+    let inner = Placement::InnerQuoted {
+        outer: crate::models::TweetId(9),
+    };
+    let deleted = Evaluation::Deleted(Deletion::Deleted);
+    let bounce_deleted = Evaluation::Deleted(Deletion::BounceDeleted);
+    let deleted_tombstone_state = |bounce_deleted, reason| {
+        TweetFieldsResultState::NotFound(TweetFieldsResultNotFound::new(
+            true,
+            bounce_deleted,
+            Some(ThriftFilteredReason::SafetyResult(ThriftSafetyResult::new(
+                None,
+                Action::Tombstone(Tombstone::new(Some(reason), None)),
+            ))),
+        ))
+    };
+    assert_eq!(
+        evaluate_tweets_state(&deleted, focal, Placement::Standalone, &policies),
+        Some(TweetFieldsResultState::NotFound(
+            TweetFieldsResultNotFound::new(true, false, None),
+        )),
+    );
+    assert_eq!(
+        evaluate_tweets_state(&deleted, focal, inner, &policies),
+        Some(deleted_tombstone_state(
+            false,
+            ThriftTombstoneReason::DELETED,
+        )),
+    );
+    for placement in [Placement::Standalone, inner] {
+        assert_eq!(
+            evaluate_tweets_state(&bounce_deleted, focal, placement, &policies),
+            Some(deleted_tombstone_state(
+                true,
+                ThriftTombstoneReason::BOUNCE_DELETED,
+            )),
+        );
+    }
+    for (evaluation, placement) in [
+        (&deleted, Placement::Standalone),
+        (&deleted, inner),
+        (&bounce_deleted, Placement::Standalone),
+        (&bounce_deleted, inner),
+    ] {
+        let state = evaluate_tweets_state(evaluation, focal, placement, &policies).unwrap();
+        let expected = TweetEvaluationOutcome::ResultStateThriftCompact(
+            xai_x_thrift::serialize_compact(&state).unwrap().into(),
+        );
+        assert_eq!(
+            evaluate_tweets_outcome(Some(evaluation), focal, placement, &policies),
+            expected,
+            "{evaluation:?} {placement:?}"
+        );
     }
 }

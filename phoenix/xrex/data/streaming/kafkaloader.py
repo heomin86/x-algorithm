@@ -188,6 +188,7 @@ _kafka_history_url_embedding = None
 _kafka_history_url_embedding_mget_seconds = None
 _kafka_candidate_mm_embedding = None
 _kafka_candidate_mm_embedding_mget_seconds = None
+_kafka_batch_gather_verify_mismatches = None
 
 _training_metrics_initialized = False
 _training_histograms: dict[str, Any] = {}
@@ -321,6 +322,7 @@ def _init_otel_metrics(
     global _kafka_partition_delivered_offset
     global _kafka_history_url_embedding, _kafka_history_url_embedding_mget_seconds
     global _kafka_candidate_mm_embedding, _kafka_candidate_mm_embedding_mget_seconds
+    global _kafka_batch_gather_verify_mismatches
     global _training_metrics_initialized, _training_histograms, _training_metric_values
     global _training_cluster_name, _TRAINER_KEY_MAP, _KNOWN_OTEL_KEYS
     global metrics_server_started
@@ -581,6 +583,12 @@ def _init_otel_metrics(
     _kafka_batch_processing_time = _meter.create_histogram(
         name="recsys_kafka_batch_processing_seconds",
         description="Time spent processing Kafka batches",
+        unit="1",
+    )
+
+    _kafka_batch_gather_verify_mismatches = _meter.create_counter(
+        name="recsys_kafka_batch_gather_verify_mismatches_total",
+        description="Parity mismatches detected by verify_batch_gather_batches against legacy",
         unit="1",
     )
 
@@ -1138,6 +1146,33 @@ def inspect_prepared_batch(
     )
 
 
+_UNSET = object()
+
+
+class _locked_cached_property(cached_property):
+    def __init__(self, func):
+        super().__init__(func)
+        self._lock = threading.Lock()
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        name = self.attrname
+        if name is None:
+            raise TypeError(
+                "Cannot use _locked_cached_property instance without calling __set_name__ on it."
+            )
+        val = instance.__dict__.get(name, _UNSET)
+        if val is not _UNSET:
+            return val
+        with self._lock:
+            val = instance.__dict__.get(name, _UNSET)
+            if val is _UNSET:
+                val = self.func(instance)
+                instance.__dict__[name] = val
+            return val
+
+
 @configclass
 class PhoenixKafkaDataset(PhoenixDataset):
     name: str = ""
@@ -1207,6 +1242,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
     history_url_embedding_dc: str = "atla"
     history_url_embedding_required: bool = True
     history_url_ranked_pages: bool = False
+    history_url_page_slots: int = 1
     history_url_embedding_cache_entries: int = 200_000
     history_url_embedding_timeout_s: float = 0.1
     history_url_embedding_sample_rate: float = 1.0
@@ -1403,11 +1439,15 @@ class PhoenixKafkaDataset(PhoenixDataset):
             ads_late_window_heads=self.ads_late_window_heads,
             page_records=self.page_records,
             read_feed_position=self.read_feed_position,
+            entry_token=self.entry_token,
+            entry_token_initial_only=self.entry_token_initial_only,
+            entry_token_dropout=self.entry_token_dropout,
             id_list_specs=self.id_list_specs or None,
             long_term_author_profile_size=self.long_term_author_profile_size,
             history_url_embedding_dim=self.history_url_embedding_dim,
             history_url_embedding_fn=history_url_lookup,
             history_url_id_columns=url_id_columns,
+            history_url_page_slots=self.history_url_page_slots,
             candidate_embedding_fn=candidate_mm_lookup,
             read_ads_engagement_counts=self.read_ads_engagement_counts,
             read_ads_ctr_features=self.read_ads_ctr_features,
@@ -1426,6 +1466,8 @@ class PhoenixKafkaDataset(PhoenixDataset):
             teacher_ad_table=self._teacher_ad_tables if self.teacher_ad_emb_dim else None,
             teacher_ad_table_lag_ms=self.teacher_ad_table_lag_ms,
             ranker_group_reader=self.ranker_group_reader,
+            batch_gather_mode=self.batch_gather_mode,
+            verify_batch_gather_batches=self.verify_batch_gather_batches,
         )
 
         cardinality = inspect_prepared_batch(
@@ -1458,6 +1500,12 @@ class PhoenixKafkaDataset(PhoenixDataset):
             }
             if _kafka_batch_processing_time:
                 _kafka_batch_processing_time.record(total_elapsed, shard_attrs)
+            if _kafka_batch_gather_verify_mismatches and self.verify_batch_gather_batches > 0:
+                from xrex.data.recsys.recsys_batch import take_batch_gather_verify_mismatches
+
+                verify_mismatches = take_batch_gather_verify_mismatches()
+                if verify_mismatches > 0:
+                    _kafka_batch_gather_verify_mismatches.add(verify_mismatches, shard_attrs)
             if _kafka_messages_processed:
                 _kafka_messages_processed.add(len(batch), shard_attrs)
             if _kafka_embedding_zero_filled and embedding_col_name is not None:
@@ -1479,8 +1527,13 @@ class PhoenixKafkaDataset(PhoenixDataset):
 
         return example
 
-    @cached_property
+    @_locked_cached_property
     def _history_url_lookup(self) -> HistoryUrlEmbeddingLookup | None:
+        if self.history_url_page_slots > 1 and not self.history_url_ranked_pages:
+            raise ValueError(
+                f"history_url_page_slots={self.history_url_page_slots} needs "
+                "history_url_ranked_pages: a row's other pages are its ranked pages"
+            )
         if self.history_url_embedding_dim <= 0:
             return None
         if not self.history_url_embedding_cache:
@@ -1507,7 +1560,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
             required=self.history_url_embedding_required,
         )
 
-    @cached_property
+    @_locked_cached_property
     def _candidate_mm_lookup(self) -> HistoryUrlEmbeddingLookup | None:
         if not self.candidate_mm_embedding_model_version:
             return None
@@ -1536,7 +1589,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
             name="Candidate MM embeddings",
         )
 
-    @cached_property
+    @_locked_cached_property
     def _teacher_ad_tables(self) -> teacher_ad.TeacherAdTable | teacher_ad.TeacherAdChain | None:
         table = self._load_teacher_ad_table()
         if (

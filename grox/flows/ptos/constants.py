@@ -24,11 +24,13 @@ GEMMA_PTOS_REALTIME = "oai-gemma4-26b-ptos-realtime"
 
 HIGH_FAV_THRESHOLD = 128
 
+DELUXE_CATEGORY_REASONING_MIN_FAV = 128
+
 SAFETY_PTOS_SPECIAL_VIDEO = "safety_ptos_special_video"
 TOPIC_SPECIAL_VIDEO = "safety-ptos-special-video"
 SAFETY_PTOS_GENERAL_OVERLAY_VIDEO = "safety_ptos_general_overlay_video"
 TOPIC_GENERAL_OVERLAY_VIDEO = "safety-ptos-general-overlay-video"
-GENERAL_OVERLAY_VIDEO_ROLLOUT_PCT = 5
+GENERAL_OVERLAY_VIDEO_ROLLOUT_PCT = 100
 SAFETY_PTOS_ADULT_CONTENT_LEADING_FRAMES = "safety_ptos_adult_content_leading_frames"
 TOPIC_ADULT_CONTENT_LEADING_FRAMES = "safety-ptos-adult-content-leading-frames"
 ADULT_CONTENT_LEADING_FRAMES_CROP_SECONDS = 10.0

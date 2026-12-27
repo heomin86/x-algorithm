@@ -1,10 +1,10 @@
 use super::{Rng, Shrink, shrink_vec};
 use crate::clients::socialgraph_client::Graph;
 use crate::filter_tweets::FilterTweetsEndpoint;
+use crate::hydration::decode::tweet::TweetState;
 use crate::hydration::sources::{Fault, InMemorySources, Source};
-use crate::hydration::tweet_source::TweetState;
 use crate::hydration::{BEST_EFFORT_HYDRATION_TIMEOUT, FetcherId, HYDRATION_TIMEOUT};
-use crate::ingress::{evaluate_tweets_batch, filter_tweets_batch};
+use crate::ingress::{ParsedPost, post_batch};
 use crate::metrics::{Endpoint, Metrics, RequestLevel};
 use crate::models::viewer::Client;
 use crate::models::{
@@ -14,7 +14,7 @@ use crate::models::{
 };
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{PostEvaluation, PostEvaluator, PostObserver};
-use crate::rules::{Rpc, SafetyLevel};
+use crate::rules::{Rpc, RuleEngine, SafetyLevel};
 use crate::scenario::{Wire, tweet_data};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -1081,20 +1081,21 @@ impl TweetSpec {
         }
     }
 
-    fn to_label_map(&self) -> vf_pb::SafetyLabelMap {
+    fn to_label_map(&self) -> xai_safety_label_store_proto::SafetyLabelMap {
+        use xai_safety_label_store_proto as sls_pb;
         let labels = self
             .labels
             .iter()
             .map(|l| {
                 let safety_label_source = l.by_agent.then(|| {
-                    vf_pb::safety_label::SafetyLabelSource::ToolAction(vf_pb::ToolAction {
+                    sls_pb::safety_label::SafetyLabelSource::ToolAction(sls_pb::ToolAction {
                         agent_tool: 1,
                         actor_ldap: "agent".to_owned(),
                     })
                 });
                 (
                     l.label_type.0,
-                    vf_pb::SafetyLabel {
+                    sls_pb::SafetyLabel {
                         source: l.source.clone(),
                         safety_label_source,
                         ..Default::default()
@@ -1102,7 +1103,7 @@ impl TweetSpec {
                 )
             })
             .collect();
-        vf_pb::SafetyLabelMap { labels }
+        sls_pb::SafetyLabelMap { labels }
     }
 }
 
@@ -1548,40 +1549,11 @@ impl Shrink for WorldSpec {
 }
 
 pub(crate) fn proto_level_for(level: SafetyLevel) -> Option<vf_pb::SafetyLevel> {
-    if !level.is_carried_by(Rpc::FilterTweets) {
-        return None;
-    }
-    (0..=255)
-        .filter_map(|n| vf_pb::SafetyLevel::try_from(n).ok())
-        .find(|&proto| {
-            SafetyLevel::parse(crate::rules::WireLevel::FilterTweets(proto)) == Ok(level)
-        })
+    level.spec().filter_tweets_proto()
 }
 
 pub(crate) fn thrift_level_for(level: SafetyLevel) -> Option<i32> {
-    if !level.is_carried_by(Rpc::EvaluateTweets) {
-        return None;
-    }
-    xai_x_thrift::safety_level::SafetyLevel::ENUM_VALUES
-        .iter()
-        .copied()
-        .find(|&thrift| {
-            SafetyLevel::parse(crate::rules::WireLevel::EvaluateTweets(thrift.0)) == Ok(level)
-        })
-        .map(|thrift| thrift.0)
-}
-
-pub(crate) fn search_level_for(level: SafetyLevel) -> Option<i32> {
-    if !level.is_carried_by(Rpc::FilterSearch) {
-        return None;
-    }
-    xai_x_thrift::safety_level::SafetyLevel::ENUM_VALUES
-        .iter()
-        .copied()
-        .find(|&thrift| {
-            SafetyLevel::parse(crate::rules::WireLevel::FilterSearch(thrift.0)) == Ok(level)
-        })
-        .map(|thrift| thrift.0)
+    level.spec().evaluate_tweets_thrift().map(|thrift| thrift.0)
 }
 
 pub(crate) fn best_effort_fetchers() -> Vec<FetcherId> {
@@ -1662,18 +1634,21 @@ pub(crate) async fn run_post_evaluator<O: PostObserver>(
             },
         })
         .collect();
-    let batch = match retweet_merge {
-        RetweetMerge::Merged => {
-            evaluate_tweets_batch(evaluator.rule_engine(), switches, viewer, level, candidates)
-        }
-        RetweetMerge::Unmerged => {
-            filter_tweets_batch(evaluator.rule_engine(), switches, viewer, level, candidates)
-        }
+    let (rpc, endpoint) = match retweet_merge {
+        RetweetMerge::Merged => (crate::rules::Rpc::EvaluateTweets, Endpoint::EvaluateTweets),
+        RetweetMerge::Unmerged => (crate::rules::Rpc::FilterTweets, Endpoint::FilterTweets),
     };
-    let endpoint = match retweet_merge {
-        RetweetMerge::Merged => Endpoint::EvaluateTweets,
-        RetweetMerge::Unmerged => Endpoint::FilterTweets,
-    };
+    let batch = post_batch(
+        rpc,
+        evaluator.rule_engine(),
+        switches,
+        level,
+        ParsedPost {
+            viewer,
+            candidates,
+            search: None,
+        },
+    );
     let metrics = Metrics::none().request(endpoint, RequestLevel::Named(level));
     let (_, outcomes) = evaluator.run(batch, &metrics, observer).await;
     outcomes
@@ -1699,6 +1674,10 @@ impl WorldHarness {
             wire,
             filter_tweets,
         }
+    }
+
+    pub(crate) fn rule_engine(&self) -> &RuleEngine {
+        self.wire.post_evaluator().rule_engine()
     }
 
     pub(crate) async fn evaluate_world<O: PostObserver>(

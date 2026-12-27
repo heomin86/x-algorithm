@@ -13,7 +13,7 @@ use xai_organic_engagement_counts::shipped;
 use xai_recsys_proto::EngagementCounts;
 use xai_redis_client::{MgetRaw, XdsRedisClient, XdsRedisConfig};
 
-const MGET_NODE_TIMEOUT: Duration = Duration::from_millis(150);
+const MGET_NODE_TIMEOUT: Duration = Duration::from_millis(80);
 const DECODE_THREADS: usize = 8;
 
 pub fn immersive_video_author_counts_group() -> FeatureGroup {
@@ -80,7 +80,11 @@ fn classify(raw: MgetRaw) -> Vec<Result<Option<Vec<u8>>, String>> {
 
 #[async_trait]
 impl BytesCache for DragonflyCountsCache {
-    async fn mget(&self, keys: &[Vec<u8>]) -> Vec<Result<Option<Vec<u8>>, String>> {
+    async fn mget(
+        &self,
+        keys: &[Vec<u8>],
+        _shard_timeout: Duration,
+    ) -> Vec<Result<Option<Vec<u8>>, String>> {
         classify(self.xds.mget_raw_detailed(keys, MGET_NODE_TIMEOUT).await)
     }
 }

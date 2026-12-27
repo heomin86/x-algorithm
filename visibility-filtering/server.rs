@@ -11,6 +11,9 @@ use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
 use xai_dark_traffic::RejectDarkTrafficLayer;
 use xai_grpc_compression::GrpcZstdLayer;
+use xai_visibility_common::client_rpc::{
+    HTTP2_INITIAL_CONNECTION_WINDOW_SIZE, HTTP2_INITIAL_STREAM_WINDOW_SIZE,
+};
 use xai_visibility_filtering_proto as vf_pb;
 use xai_x_rpc::grpc_client::TlsMode;
 use xai_x_service_builder::{XService, XServiceBuilder};
@@ -41,6 +44,9 @@ pub async fn serve<S: XService<Config = Option<MetadataMap>>>(
         .datacenter(args.datacenter)
         .otel_endpoint(args.otel_endpoint)
         .with_tls(TlsMode::server_mtls_from_env()?)
+        .with_initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW_SIZE)
+        .with_initial_connection_window_size(HTTP2_INITIAL_CONNECTION_WINDOW_SIZE)
+        .with_http2_adaptive_window(false)
         .with_reflection(vf_pb::FILE_DESCRIPTOR_SET)
         .with_layer(dark_traffic_setup::resolve_layer())
         .with_layer(RejectDarkTrafficLayer::from_env())
@@ -119,6 +125,7 @@ impl vf_pb::VisibilityFilteringService for VFServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hydration::decode::tweet::TweetState;
     use crate::hydration::sources::InMemorySources;
     use crate::params::ClientSwitches;
     use crate::scenario::{tweet_data, Wire};
@@ -171,13 +178,18 @@ mod tests {
     #[tokio::test]
     async fn evaluate_tweets_loopback_decodes_evaluated_and_not_evaluated() {
         let (channel, handle) = serve(server(
-            InMemorySources::default().tweet(1, 100).authors(&[100]),
+            InMemorySources::default()
+                .tweet(1, 100)
+                .authors(&[100])
+                .tweet_state(3, TweetState::BounceDeleted),
         ))
         .await;
         let client = XaiVfClient::from_channel(channel);
         let found = TweetFieldsResultState::Found(TweetFieldsResultFound::new(None));
         let not_found =
             TweetFieldsResultState::NotFound(TweetFieldsResultNotFound::new(false, false, None));
+        let bounce_deleted =
+            TweetFieldsResultState::NotFound(TweetFieldsResultNotFound::new(true, true, None));
         let home = client
             .evaluate_tweets(
                 vf_pb::EvaluateTweetsRequest {
@@ -186,6 +198,7 @@ mod tests {
                         tweet_data(1, None),
                         tweet_data(1, Some(2)),
                         tweet_data(2, None),
+                        tweet_data(3, None),
                     ],
                     ..Default::default()
                 },
@@ -201,6 +214,7 @@ mod tests {
                 EvaluationResult::Evaluated(Box::new(found)),
                 EvaluationResult::NotEvaluated,
                 EvaluationResult::Evaluated(Box::new(not_found)),
+                EvaluationResult::Evaluated(Box::new(bounce_deleted)),
             ]
         );
     }
@@ -252,33 +266,30 @@ mod tests {
 
     #[tokio::test]
     async fn filter_search_loopback() {
-        use vf_pb::search_visibility_result::Outcome;
+        use xai_visibility_filtering::search::{SearchContext, SearchOutcome, SearchRequest};
 
         let (channel, handle) = serve(server(
             InMemorySources::default().tweet(1, 100).authors(&[100]),
         ))
         .await;
-        let mut client = VisibilityFilteringServiceClient::new(channel)
-            .send_compressed(CompressionEncoding::Zstd)
-            .accept_compressed(CompressionEncoding::Zstd);
-        let response = client
-            .filter_search(vf_pb::FilterSearchRequest {
-                safety_level: 6,
-                viewer_id: None,
-                post_ids: vec![1, 2],
-                search_context: None,
-            })
+        let client = XaiVfClient::from_channel(channel);
+        let outcomes = client
+            .filter_search(
+                SearchRequest {
+                    safety_level: xai_x_thrift::safety_level::SafetyLevel::SEARCH_TOP,
+                    viewer_id: None,
+                    post_ids: &[1, 2],
+                    search_context: SearchContext::default(),
+                },
+                &Default::default(),
+            )
             .await;
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
 
-        let results = response.unwrap().into_inner().results;
         assert_eq!(
-            results.into_iter().map(|r| r.outcome).collect::<Vec<_>>(),
-            vec![
-                Some(Outcome::Allowed(vf_pb::Allowed {})),
-                Some(Outcome::NotFound(vf_pb::NotFound {})),
-            ]
+            outcomes.unwrap(),
+            vec![SearchOutcome::Allowed, SearchOutcome::NotFound]
         );
     }
 }

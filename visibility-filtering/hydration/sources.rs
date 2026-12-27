@@ -1,24 +1,26 @@
-use crate::clients::hedge::{error_expired, status_expired, HedgeBatch, HedgeBudget};
+use crate::clients::hedge::{
+    HedgeBatch, HedgeLabel, HedgePolicy, NotFoundPolicy, error_expired, status_expired,
+};
 use crate::clients::sls_client::SlsSafetyLabelsClient;
 use crate::clients::socialgraph_client::{EdgeQuery, SocialgraphClient};
 use crate::clients::wingman_client::WingmanClient;
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
-use crate::hydration::community_source::{CommunityPost, CommunitySource};
 use crate::hydration::decode::author::{AuthorFallbackCache, AuthorNotFound};
 use crate::hydration::decode::tweet::TweetFallbackCache;
-use crate::hydration::execute::{send, InFlight, Timed};
+use crate::hydration::execute::{InFlight, Timed, send};
 use crate::hydration::fetcher::{Fetcher, FetcherId, Fetchers};
 use crate::hydration::hydrator::{Edge, EdgeKey};
 use crate::hydration::inventory::Answer;
+use crate::hydration::plan::SafetyLabelQuery;
 use crate::hydration::store::{CallRequest, FetcherKey, Store};
-use crate::hydration::tweet_source::TweetSource;
-use crate::metrics::{Metrics, RequestMetrics};
-use futures::future::BoxFuture;
+use crate::metrics::RequestMetrics;
+use futures::future::{BoxFuture, join_all};
 use rustc_hash::FxHashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
+use std::time::Duration;
 use strum::VariantArray;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use xai_core_entities::gizmoduck_client::{GizmoduckClient, QueryFields};
@@ -30,12 +32,15 @@ mod safety_labels;
 mod socialgraph;
 mod strato;
 mod tes;
+mod wingman;
+
+pub(crate) use strato::{CommunityPost, STRATOSERVER_MAX_BATCH_SIZE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Expired;
 
 pub(crate) trait SourceFetch: 'static {
-    const DECIDES_EXISTENCE: bool;
+        const DECIDES_EXISTENCE: bool;
 
     type Key: Copy + Eq + Hash;
     type Reply: Batches;
@@ -45,15 +50,11 @@ pub(crate) trait SourceFetch: 'static {
         input: &'c Input<'c>,
     ) -> impl Future<Output = Result<Self::Reply, Expired>> + Send + 'c;
 
-    fn count_missing(_: &CallContext<'_>, reply: Self::Reply) -> Self::Reply {
+        fn fall_back(_: &CallContext<'_>, _: &Input<'_>, reply: Self::Reply) -> Self::Reply {
         reply
     }
 
-    fn fall_back(_: &CallContext<'_>, _: &Input<'_>, reply: Self::Reply) -> Self::Reply {
-        reply
-    }
-
-    fn count(_: &CallContext<'_>, _: &Input<'_>, reply: Self::Reply) -> Self::Reply {
+        fn count(_: &CallContext<'_>, _: &Input<'_>, reply: Self::Reply) -> Self::Reply {
         reply
     }
 
@@ -92,15 +93,15 @@ pub(crate) struct Input<'c> {
     pub(crate) fields: &'c [QueryFields],
     pub(crate) queries: &'c [EdgeQuery],
     pub(crate) community_posts: &'c [CommunityPost],
+    pub(crate) safety_labels: &'c SafetyLabelQuery,
     pub(crate) label: (&'static str, &'static str),
-    pub(crate) metrics: &'c Metrics,
+    pub(crate) metrics: &'c RequestMetrics,
     #[cfg(test)]
     pub(crate) fetcher: FetcherId,
 }
 
 pub(crate) struct CallContext<'p> {
     pub(crate) metrics: &'p RequestMetrics,
-    pub(crate) label: (&'static str, &'static str),
     pub(crate) tweet_cache: Option<&'p TweetFallbackCache>,
     pub(crate) author_cache: Option<&'p AuthorFallbackCache>,
     pub(crate) author_not_found: AuthorNotFound,
@@ -252,6 +253,7 @@ macro_rules! sources {
 sources! {
     TesPureCoreData => "tes",
     TesTweetForVisibility => "tes",
+    TesTweetForVisibilityCore => "tes",
     TesConversationControl => "tes",
     TesQuotedTweet => "tes",
     TesTweetState => "tes",
@@ -273,20 +275,29 @@ sources! {
     ActorPhones => "notifinfra",
 }
 
+pub(crate) const CONVERSATION_CONTROL_HEDGE_DELAY: Duration = Duration::from_millis(10);
+pub(crate) const TWEET_FOR_VISIBILITY_HEDGE_DELAY: Duration = Duration::from_millis(35);
+pub(crate) const TWEET_FOR_VISIBILITY_CORE_HEDGE_DELAY: Duration = Duration::from_millis(20);
+pub(crate) const GIZMODUCK_VIEWER_HEDGE_DELAY: Duration = Duration::from_millis(12);
+pub(crate) const GIZMODUCK_USERS_HEDGE_DELAY: Duration = Duration::from_millis(20);
+pub(crate) const SOCIALGRAPH_HEDGE_DELAY: Duration = Duration::from_millis(8);
+pub(crate) const STRATO_HEDGE_DELAY: Duration = Duration::from_millis(10);
+
 pub(crate) struct Backends {
     pub(crate) tes: Arc<dyn TESClient + Send + Sync>,
-    pub(crate) conversation_control_hedge: HedgeBudget,
-    pub(crate) tweet_for_visibility_hedge: HedgeBudget,
-    pub(crate) tweets: TweetSource,
+    pub(crate) tes_strato: Arc<StratoGrpc>,
+    pub(crate) conversation_control_hedge: HedgePolicy,
+    pub(crate) tweet_for_visibility_hedge: HedgePolicy,
+    pub(crate) tweet_for_visibility_core_hedge: HedgePolicy,
     pub(crate) gizmoduck: Arc<dyn GizmoduckClient + Send + Sync>,
-    pub(crate) gizmoduck_viewer_hedge: HedgeBudget,
-    pub(crate) gizmoduck_users_hedge: HedgeBudget,
+    pub(crate) gizmoduck_viewer_hedge: HedgePolicy,
+    pub(crate) gizmoduck_users_hedge: HedgePolicy,
     pub(crate) socialgraph: Arc<dyn SocialgraphClient + Send + Sync>,
+    pub(crate) socialgraph_hedge: HedgePolicy,
     pub(crate) strato: StratoGrpc,
-    pub(crate) stratoserver_hedge: HedgeBudget,
+    pub(crate) stratoserver_hedge: HedgePolicy,
     pub(crate) wingman: Arc<dyn WingmanClient>,
     pub(crate) safety_labels: SlsSafetyLabelsClient,
-    pub(crate) communities: CommunitySource,
 }
 
 pub(crate) struct ProdSources {
@@ -354,24 +365,35 @@ fn all_map_expired<K: Eq + Hash, T, S: std::hash::BuildHasher>(
     is_expired(first) && keys.all(is_expired)
 }
 
-struct BatchAttempt<B> {
-    batch: B,
+struct BatchAttempt<V> {
+    batch: RawHydrationBatch<V>,
     all_expired: bool,
 }
 
-impl<B> BatchAttempt<B> {
-    fn into_result(self) -> Result<B, Expired> {
+impl<V> BatchAttempt<V> {
+    fn into_result(self) -> Result<RawHydrationBatch<V>, Expired> {
         if self.all_expired {
             Err(Expired)
         } else {
             Ok(self.batch)
         }
     }
+
+    fn from_results<S: BuildHasher>(
+        keys: impl IntoIterator<Item = u64> + Clone,
+        results: HashMap<u64, anyhow::Result<Option<V>>, S>,
+    ) -> Self {
+        let all_expired = all_map_expired(keys.clone(), &results);
+        Self {
+            batch: HydrationBatch::from_results(keys, results),
+            all_expired,
+        }
+    }
 }
 
-impl<K, B: HedgeBatch<K>> HedgeBatch<K> for BatchAttempt<B> {
-    fn is_complete(&self, keys: &[K]) -> bool {
-        self.batch.is_complete(keys)
+impl<V> HedgeBatch<u64> for BatchAttempt<V> {
+    fn is_complete(&self, keys: &[u64], not_found: NotFoundPolicy) -> bool {
+        self.batch.is_complete(keys, not_found)
     }
 
     fn has_any_ok(&self) -> bool {
@@ -390,10 +412,59 @@ impl<K, B: HedgeBatch<K>> HedgeBatch<K> for BatchAttempt<B> {
     }
 }
 
+async fn run_chunks<'a, I, V, Fut>(
+    items: &'a [I],
+    chunk_size: usize,
+    run_chunk: impl Fn(&'a [I]) -> Fut,
+) -> Result<RawHydrationBatch<V>, Expired>
+where
+    Fut: Future<Output = BatchAttempt<V>>,
+{
+    if items.is_empty() {
+        return Ok(HydrationBatch::default());
+    }
+    if items.len() <= chunk_size {
+        return run_chunk(items).await.into_result();
+    }
+    let attempts = join_all(items.chunks(chunk_size).map(run_chunk)).await;
+    if attempts.iter().all(|attempt| attempt.all_expired) {
+        return Err(Expired);
+    }
+    let mut results = FxHashMap::with_capacity_and_hasher(items.len(), Default::default());
+    for attempt in attempts {
+        for (key, hydrated) in attempt.batch.into_hydrated() {
+            results.entry(key).or_insert(hydrated);
+        }
+    }
+    Ok(HydrationBatch::from_hydrated(results))
+}
+
+async fn hedge_chunks<'a, V, Fut>(
+    hedge: &HedgePolicy,
+    label: HedgeLabel,
+    keys: &'a [u64],
+    chunk_size: usize,
+    not_found: NotFoundPolicy,
+    call: impl Fn(&'a [u64]) -> Fut,
+) -> Result<RawHydrationBatch<V>, Expired>
+where
+    Fut: Future<Output = BatchAttempt<V>>,
+{
+    run_chunks(keys, chunk_size, |chunk| {
+        let call = &call;
+        hedge.run_batch(label, chunk, not_found, move || call(chunk))
+    })
+    .await
+}
+
 #[cfg(test)]
 mod expiry_tests {
     use super::*;
+    use crate::clients::hedge::{HedgeOutcome, RecordingHedgeMetrics};
     use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::{Instant, sleep};
     use tonic::Status;
 
     #[test]
@@ -425,10 +496,155 @@ mod expiry_tests {
         assert!(all_map_expired([1u64], &partial_map));
         assert!(!all_map_expired(std::iter::empty::<u64>(), &partial_map));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedge_chunks_hedges_independently_fast_paths_single_chunk_and_classifies_expiry() {
+        let delay = Duration::from_millis(20);
+        let label = ("tes", "chunk_test");
+        fn chunk_batch(
+            chunk: &[u64],
+            mut make: impl FnMut(u64) -> Hydrated<u64>,
+        ) -> RawHydrationBatch<u64> {
+            HydrationBatch::from_hydrated(chunk.iter().map(|&k| (k, make(k))).collect())
+        }
+
+        let recorded = Mutex::new(Vec::<Vec<u64>>::new());
+        let chunk2_attempts = AtomicUsize::new(0);
+        let metrics = Arc::new(RecordingHedgeMetrics::default());
+        let policy = HedgePolicy::funded_with(delay, 1, Arc::clone(&metrics) as _);
+        let start = Instant::now();
+        let out = hedge_chunks(
+            &policy,
+            label,
+            &[1, 2, 3, 4],
+            2,
+            NotFoundPolicy::Complete,
+            |chunk| {
+                recorded.lock().unwrap().push(chunk.to_vec());
+                let is_chunk2 = chunk.first() == Some(&3);
+                let attempt = if is_chunk2 {
+                    chunk2_attempts.fetch_add(1, Ordering::SeqCst)
+                } else {
+                    0
+                };
+                async move {
+                    let ms = if !is_chunk2 || attempt > 0 { 5 } else { 100 };
+                    sleep(Duration::from_millis(ms)).await;
+                    BatchAttempt {
+                        batch: chunk_batch(chunk, |k| {
+                            Hydrated::Found(k * 10 + u64::try_from(attempt).unwrap())
+                        }),
+                        all_expired: false,
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(start.elapsed(), delay + Duration::from_millis(5));
+        assert_eq!(
+            [1, 2, 3, 4].map(|k| out.hydrated(&k).cloned()),
+            [
+                Some(Hydrated::Found(10)),
+                Some(Hydrated::Found(20)),
+                Some(Hydrated::Found(31)),
+                Some(Hydrated::Found(41)),
+            ]
+        );
+        let calls = recorded.into_inner().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.iter().filter(|c| **c == [1, 2]).count(), 1);
+        assert_eq!(calls.iter().filter(|c| **c == [3, 4]).count(), 2);
+        assert_eq!(
+            metrics.take(),
+            [(label, HedgeOutcome::Fired), (label, HedgeOutcome::Won)]
+        );
+
+        for (slow, expected_calls, expected_ms) in [(false, 1usize, 5u64), (true, 2, 25)] {
+            let attempts = AtomicUsize::new(0);
+            let policy = HedgePolicy::funded(delay, 1);
+            let start = Instant::now();
+            let out = hedge_chunks(
+                &policy,
+                label,
+                &[1u64, 2],
+                2,
+                NotFoundPolicy::Complete,
+                |chunk| {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let ms = if slow && attempt == 0 { 100 } else { 5 };
+                        sleep(Duration::from_millis(ms)).await;
+                        BatchAttempt {
+                            batch: chunk_batch(chunk, Hydrated::Found),
+                            all_expired: false,
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(start.elapsed(), Duration::from_millis(expected_ms));
+            assert_eq!(attempts.load(Ordering::SeqCst), expected_calls);
+            assert_eq!(
+                [1, 2].map(|k| out.hydrated(&k).cloned()),
+                [Some(Hydrated::Found(1)), Some(Hydrated::Found(2))]
+            );
+        }
+
+        let unfunded = HedgePolicy::unfunded(delay);
+        let partial = hedge_chunks(
+            &unfunded,
+            label,
+            &[1, 2, 3, 4],
+            2,
+            NotFoundPolicy::Complete,
+            |chunk| async move {
+                let expired = chunk.first() == Some(&3);
+                BatchAttempt {
+                    batch: chunk_batch(chunk, |k| {
+                        if expired {
+                            Hydrated::Failed
+                        } else {
+                            Hydrated::Found(k)
+                        }
+                    }),
+                    all_expired: expired,
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            [1, 2, 3, 4].map(|k| partial.hydrated(&k).cloned()),
+            [
+                Some(Hydrated::Found(1)),
+                Some(Hydrated::Found(2)),
+                Some(Hydrated::Failed),
+                Some(Hydrated::Failed),
+            ]
+        );
+
+        let all_exp = hedge_chunks(
+            &unfunded,
+            label,
+            &[1, 2, 3, 4],
+            2,
+            NotFoundPolicy::Complete,
+            |chunk| async move {
+                BatchAttempt {
+                    batch: chunk_batch(chunk, |_| Hydrated::Failed),
+                    all_expired: true,
+                }
+            },
+        )
+        .await;
+        assert_eq!(all_exp.err(), Some(Expired));
+    }
 }
 
 #[cfg(test)]
-pub(crate) use in_memory::{control, found_user, suspended, Fault, InMemoryCall, InMemorySources};
+pub(crate) use in_memory::{Fault, InMemoryCall, InMemorySources, control, found_user, suspended};
 
 #[cfg(test)]
 mod fake_backends;

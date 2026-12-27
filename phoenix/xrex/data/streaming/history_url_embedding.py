@@ -6,6 +6,7 @@ import collections
 import dataclasses
 import logging
 import os
+import random
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -25,7 +26,107 @@ _ERROR_BACKOFF_S = 10.0
 _LOG_INTERVAL_S = 300.0
 _XDS_DISCOVERY_TIMEOUT_S = 60.0
 _XDS_DISCOVERY_POLL_INTERVAL_S = 0.5
+_XDS_STARTUP_JITTER_S = 2.0
 _XDS_BOOTSTRAP_ENVS = ("GRPC_XDS_BOOTSTRAP", "GRPC_XDS_BOOTSTRAP_CONFIG")
+
+_SHARED_CLIENTS_LOCK = threading.Lock()
+_SHARED_CLIENTS: dict[tuple[object, str, str, float], MGetClient] = {}
+
+
+def _wait_for_xds_endpoints(
+    client: object,
+    *,
+    cache: str,
+    dc: str,
+    source: str,
+    name: str,
+    discovery_timeout: float,
+    discovery_poll_interval: float,
+    required: bool,
+) -> int:
+    start = time.monotonic()
+    deadline = start + max(discovery_timeout, 0.0)
+    endpoints = client.endpoint_count()
+    while endpoints == 0 and time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        time.sleep(min(discovery_poll_interval, remaining))
+        endpoints = client.endpoint_count()
+    if endpoints == 0:
+        waited_s = time.monotonic() - start
+        if required:
+            raise RuntimeError(
+                f"xDS discovery found no endpoints for Dragonfly {cache!r} in {dc!r} with the "
+                f"{source} bootstrap after {waited_s:.1f}s; check its discovery server"
+            )
+        rank_logger.warning(
+            "%s cache %s (%s, bootstrap %s): no endpoints after %.1fs, starting without "
+            "them; lookups read zeros until discovery delivers endpoints",
+            name,
+            cache,
+            dc,
+            source,
+            waited_s,
+        )
+    else:
+        rank_logger.info(
+            "%s cache %s (%s, bootstrap %s): %d endpoints",
+            name,
+            cache,
+            dc,
+            source,
+            endpoints,
+        )
+    return endpoints
+
+
+def _get_or_create_xds_client(
+    cache: str,
+    dc: str,
+    timeout_s: float,
+    *,
+    discovery_timeout: float,
+    discovery_poll_interval: float,
+    startup_jitter: float,
+    required: bool,
+    name: str,
+) -> MGetClient:
+    source = next((env for env in _XDS_BOOTSTRAP_ENVS if os.environ.get(env)), "no")
+    client_cls = rust_ext.load("xai_recsys_kafka_reader").XdsRedisMget
+    key = (client_cls, cache, dc, timeout_s)
+    with _SHARED_CLIENTS_LOCK:
+        cached = _SHARED_CLIENTS.get(key)
+        if cached is not None:
+            if required and cached.endpoint_count() == 0:
+                _wait_for_xds_endpoints(
+                    cached,
+                    cache=cache,
+                    dc=dc,
+                    source=source,
+                    name=name,
+                    discovery_timeout=discovery_timeout,
+                    discovery_poll_interval=discovery_poll_interval,
+                    required=True,
+                )
+            return cached
+        if startup_jitter > 0.0 and discovery_timeout > 0.0:
+            delay_s = random.uniform(0.0, startup_jitter)
+            if delay_s > 0.0:
+                time.sleep(delay_s)
+        client = client_cls(cache, dc, timeout_s)
+        _wait_for_xds_endpoints(
+            client,
+            cache=cache,
+            dc=dc,
+            source=source,
+            name=name,
+            discovery_timeout=discovery_timeout,
+            discovery_poll_interval=discovery_poll_interval,
+            required=required,
+        )
+        _SHARED_CLIENTS[key] = client
+        return client
 
 
 DEFAULT_MODEL_VERSION = "v8_2"
@@ -56,6 +157,7 @@ class UrlEmbeddingLookupStats:
     positions: int = 0
     filled_positions: int = 0
     fallback_filled_positions: int = 0
+    filled_pages: int = 0
     unique_ids: int = 0
     cache_hits: int = 0
     negative_cache_hits: int = 0
@@ -121,6 +223,7 @@ class HistoryUrlEmbeddingLookup:
         name: str = "History URL embeddings",
         discovery_timeout_s: float | None = None,
         discovery_poll_interval_s: float | None = None,
+        startup_jitter_s: float | None = None,
         required: bool = True,
     ) -> HistoryUrlEmbeddingLookup:
         discovery_timeout = (
@@ -131,42 +234,17 @@ class HistoryUrlEmbeddingLookup:
             if discovery_poll_interval_s is None
             else discovery_poll_interval_s
         )
-        source = next((name for name in _XDS_BOOTSTRAP_ENVS if os.environ.get(name)), "no")
-        start = time.monotonic()
-        client = rust_ext.load("xai_recsys_kafka_reader").XdsRedisMget(cache, dc, timeout_s)
-        deadline = start + max(discovery_timeout, 0.0)
-        endpoints = client.endpoint_count()
-        while endpoints == 0 and time.monotonic() < deadline:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                break
-            time.sleep(min(discovery_poll_interval, remaining))
-            endpoints = client.endpoint_count()
-        if endpoints == 0:
-            waited_s = time.monotonic() - start
-            if required:
-                raise RuntimeError(
-                    f"xDS discovery found no endpoints for Dragonfly {cache!r} in {dc!r} with the "
-                    f"{source} bootstrap after {waited_s:.1f}s; check its discovery server"
-                )
-            rank_logger.warning(
-                "%s cache %s (%s, bootstrap %s): no endpoints after %.1fs, starting without "
-                "them; lookups read zeros until discovery delivers endpoints",
-                name,
-                cache,
-                dc,
-                source,
-                waited_s,
-            )
-        else:
-            rank_logger.info(
-                "%s cache %s (%s, bootstrap %s): %d endpoints",
-                name,
-                cache,
-                dc,
-                source,
-                endpoints,
-            )
+        startup_jitter = _XDS_STARTUP_JITTER_S if startup_jitter_s is None else startup_jitter_s
+        client = _get_or_create_xds_client(
+            cache,
+            dc,
+            timeout_s,
+            discovery_timeout=discovery_timeout,
+            discovery_poll_interval=discovery_poll_interval,
+            startup_jitter=startup_jitter,
+            required=required,
+            name=name,
+        )
         return cls(
             client,
             cache_entries,
@@ -185,7 +263,9 @@ class HistoryUrlEmbeddingLookup:
         out: npt.NDArray[np.float16],
     ) -> None:
         batch_size, history_len, _ = url_ids.shape
-        assert out.shape == (batch_size, history_len, URL_EMBEDDING_DIM), out.shape
+        assert out.shape[:2] == (batch_size, history_len), out.shape
+        assert out.ndim in (3, 4) and out.shape[-1] == URL_EMBEDDING_DIM, out.shape
+        pages = out[:, :, None, :] if out.ndim == 3 else out
         stats = UrlEmbeddingLookupStats(rows=batch_size)
         with self._lock:
             sampled = self._rng.random(batch_size) < self._sample_rate
@@ -196,12 +276,19 @@ class HistoryUrlEmbeddingLookup:
         if len(rows) > 0:
             unique_ids, inverse = np.unique(url_ids[rows, cols, ranks], return_inverse=True)
             hit, vectors = self._lookup(unique_ids, stats)
-            usable = hit[inverse]
-            filled, first = np.unique(positions[usable], return_index=True)
-            chosen = np.flatnonzero(usable)[first]
-            out[rows[chosen], cols[chosen]] = vectors[inverse[chosen]]
-            stats.filled_positions = len(filled)
-            stats.fallback_filled_positions = int((ranks[chosen] > 0).sum())
+            usable = np.flatnonzero(hit[inverse])
+            if len(usable) > 0:
+                position = positions[usable]
+                starts = np.flatnonzero(np.r_[True, position[1:] != position[:-1]])
+                slot = np.arange(len(usable)) - np.repeat(
+                    starts, np.diff(np.r_[starts, len(usable)])
+                )
+                kept = slot < pages.shape[2]
+                chosen = usable[kept]
+                pages[rows[chosen], cols[chosen], slot[kept]] = vectors[inverse[chosen]]
+                stats.filled_positions = len(starts)
+                stats.fallback_filled_positions = int((ranks[usable[starts]] > 0).sum())
+                stats.filled_pages = len(chosen)
         with self._lock:
             self._pending.add(stats)
             self._totals.add(stats)
@@ -320,7 +407,7 @@ class HistoryUrlEmbeddingLookup:
         totals = self._totals
         rank_logger.info(
             "%s: rows=%d sampled_out=%d positions=%d filled=%d "
-            "fallback_filled=%d unique_ids=%d cache_hits=%d "
+            "fallback_filled=%d filled_pages=%d unique_ids=%d cache_hits=%d "
             "negative_cache_hits=%d redis_hits=%d redis_misses=%d redis_unanswered=%d "
             "mget_calls=%d mget_errors=%d mget_skipped=%d mget_mean_ms=%.1f cache_size=%d "
             "negative_cache_size=%d",
@@ -330,6 +417,7 @@ class HistoryUrlEmbeddingLookup:
             totals.positions,
             totals.filled_positions,
             totals.fallback_filled_positions,
+            totals.filled_pages,
             totals.unique_ids,
             totals.cache_hits,
             totals.negative_cache_hits,

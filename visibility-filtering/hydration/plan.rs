@@ -4,13 +4,87 @@ use crate::hydration::fetcher::FetcherId;
 use crate::hydration::hydrator::{Edge, NodeSpec, Part, RequestRows};
 use crate::hydration::inventory::{Stake, Tier};
 use crate::hydration::relation::Relation;
-use crate::hydration::{Hydrator, Hydrators, BEST_EFFORT_HYDRATION_TIMEOUT, HYDRATION_TIMEOUT};
+use crate::hydration::sources::Source;
+use crate::hydration::{BEST_EFFORT_HYDRATION_TIMEOUT, HYDRATION_TIMEOUT, Hydrator, Hydrators};
+use crate::models::{SafetyLabelMap, SafetyLabelType};
 use crate::rules::{Rpc, SafetyLevel};
 use std::fmt;
 use std::iter;
 use std::time::Duration;
 use strum::VariantArray;
 use xai_core_entities::gizmoduck_client::QueryFields;
+use xai_visibility_common::safety_label_wire::MAX_PRESENCE_LABEL_TYPES;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SafetyLabelQuery {
+    label_types: Vec<i32>,
+    metadata_trigger_mask: u64,
+}
+
+impl SafetyLabelQuery {
+    #[cfg(test)]
+    pub(crate) fn empty() -> &'static Self {
+        static EMPTY: SafetyLabelQuery = SafetyLabelQuery {
+            label_types: Vec::new(),
+            metadata_trigger_mask: 0,
+        };
+        &EMPTY
+    }
+
+    pub(crate) fn compile(
+        labels: impl IntoIterator<Item = SafetyLabelType>,
+        metadata_labels: impl IntoIterator<Item = SafetyLabelType>,
+    ) -> Self {
+        let metadata: Vec<i32> = metadata_labels.into_iter().map(|lt| lt.0).collect();
+        let mut label_types: Vec<i32> = labels
+            .into_iter()
+            .map(|lt| lt.0)
+            .chain(metadata.iter().copied())
+            .collect();
+        label_types.sort_unstable();
+        label_types.dedup();
+        assert!(
+            label_types.len() <= MAX_PRESENCE_LABEL_TYPES,
+            "safety label plan requires {} labels, exceeding GetSafetyLabelPresence limit of {MAX_PRESENCE_LABEL_TYPES}",
+            label_types.len()
+        );
+        let mut metadata_trigger_mask = 0u64;
+        for (bit, &wire_id) in label_types.iter().enumerate() {
+            if metadata.contains(&wire_id)
+                && let Ok(shift) = u32::try_from(bit)
+            {
+                metadata_trigger_mask |= 1u64 << shift;
+            }
+        }
+        Self {
+            label_types,
+            metadata_trigger_mask,
+        }
+    }
+
+    pub(crate) fn label_types(&self) -> &[i32] {
+        &self.label_types
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.label_types.is_empty()
+    }
+
+    #[inline]
+    pub(crate) const fn needs_metadata(&self, mask: u64) -> bool {
+        (mask & self.metadata_trigger_mask) != 0
+    }
+
+    #[inline]
+    pub(crate) fn decode_presence(&self, mask: u64) -> SafetyLabelMap {
+        SafetyLabelMap::from_mask(mask, &self.label_types)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn metadata_trigger_mask(&self) -> u64 {
+        self.metadata_trigger_mask
+    }
+}
 
 pub(crate) struct HydrationPlan {
     level: SafetyLevel,
@@ -22,6 +96,7 @@ pub(crate) struct HydrationPlan {
     logged_out_nodes: Hydrators,
     deciding_existence: Hydrators,
     viewer_labels_only_age_gate: bool,
+    use_tweet_core: bool,
     follows_demand: Option<EdgeDemand>,
 }
 
@@ -35,6 +110,7 @@ pub(super) struct Group {
     edges: Vec<(Edge, Graph, EdgeDirection, Hydrators)>,
     fields: Vec<QueryFields>,
     fields_without_labels: Vec<QueryFields>,
+    safety_labels: SafetyLabelQuery,
     readers: Vec<usize>,
 }
 
@@ -128,6 +204,7 @@ impl HydrationPlan {
                     edges: Vec::new(),
                     fields: Vec::new(),
                     fields_without_labels: Vec::new(),
+                    safety_labels: SafetyLabelQuery::default(),
                     readers: Vec::new(),
                 }),
             }
@@ -201,6 +278,7 @@ impl HydrationPlan {
                 .filter(|node| spec_of(*node).stake() == Stake::Exists)
                 .fold(Hydrators::empty(), Hydrators::with),
             viewer_labels_only_age_gate: false,
+            use_tweet_core: false,
             follows_demand,
         }
     }
@@ -208,6 +286,62 @@ impl HydrationPlan {
     pub(crate) fn with_viewer_labels_only_age_gate(mut self, only_age_gate: bool) -> Self {
         self.viewer_labels_only_age_gate = only_age_gate;
         self
+    }
+
+    pub(crate) fn with_safety_labels(
+        mut self,
+        tweet: SafetyLabelQuery,
+        reacted_to: SafetyLabelQuery,
+    ) -> Self {
+        let (mut tweet, mut reacted_to) = (Some(tweet), Some(reacted_to));
+        for group in &mut self.groups {
+            if group.nodes.contains(Hydrator::TweetSafetyLabels) {
+                if let Some(query) = tweet.take() {
+                    group.safety_labels = query;
+                }
+            } else if group.nodes.contains(Hydrator::ReactedToPostSafetyLabels)
+                && let Some(query) = reacted_to.take()
+            {
+                group.safety_labels = query;
+            }
+        }
+        self.assert_safety_labels_configured();
+        self
+    }
+
+    pub(crate) fn unconfigured_safety_label_group(&self) -> Option<(&'static str, &'static str)> {
+        self.groups
+            .iter()
+            .find(|group| {
+                (group.nodes.contains(Hydrator::TweetSafetyLabels)
+                    || group.nodes.contains(Hydrator::ReactedToPostSafetyLabels))
+                    && group.safety_labels.is_empty()
+            })
+            .map(Group::label)
+    }
+
+    pub(crate) fn assert_safety_labels_configured(&self) {
+        let missing = self.unconfigured_safety_label_group();
+        assert!(
+            missing.is_none(),
+            "{:?} {:?} plans safety labels without a non-empty SafetyLabelQuery",
+            self.level,
+            missing
+        );
+    }
+
+    pub(crate) fn enable_tweet_core(&mut self) {
+        if !self.nodes.contains(Hydrator::Tweet) {
+            return;
+        }
+        self.use_tweet_core = true;
+        let spec = self.node_spec(Hydrator::Tweet);
+        for group in &mut self.groups {
+            if group.nodes.contains(Hydrator::Tweet) {
+                group.fetcher = spec.fetcher();
+                group.label = spec.label();
+            }
+        }
     }
 
     pub(super) fn viewer_labels_only_age_gate(&self) -> bool {
@@ -250,8 +384,43 @@ impl HydrationPlan {
             == Hydrators::VIEWER_AGE_VERIFICATION
     }
 
-    pub(super) fn reads_tweet(&self) -> bool {
+    pub(crate) fn reads_tweet(&self) -> bool {
         self.nodes.contains(Hydrator::Tweet)
+    }
+
+    pub(crate) fn uses_tweet_core(&self) -> bool {
+        self.use_tweet_core
+    }
+
+    #[cfg(test)]
+    pub(crate) fn safety_label_query(&self, node: Hydrator) -> Option<&SafetyLabelQuery> {
+        self.groups
+            .iter()
+            .find(|group| group.nodes.contains(node))
+            .map(Group::safety_labels)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn best_effort_flock_graphs(&self) -> Vec<Graph> {
+        let mut candidates = Vec::new();
+        let mut must_have = Vec::new();
+        for group in &self.groups {
+            let group_is_best_effort = group
+                .nodes
+                .iter()
+                .all(|node| self.node_spec(node).stake().tier() == Tier::BestEffort);
+            for &(_, graph, _, _) in &group.edges {
+                if group_is_best_effort {
+                    if !candidates.contains(&graph) {
+                        candidates.push(graph);
+                    }
+                } else if !must_have.contains(&graph) {
+                    must_have.push(graph);
+                }
+            }
+        }
+        candidates.retain(|graph| !must_have.contains(graph));
+        candidates
     }
 
     pub(super) fn callable(&self, viewer_id: Option<u64>) -> Hydrators {
@@ -275,13 +444,23 @@ impl HydrationPlan {
             .filter(|_| node == Hydrator::Follows)
     }
 
+    #[cfg(test)]
+    pub(crate) fn follows_demand(&self) -> Option<&EdgeDemand> {
+        self.follows_demand.as_ref()
+    }
+
     pub(super) fn node_spec(&self, node: Hydrator) -> NodeSpec {
-        node_spec_with(
+        let mut spec = node_spec_with(
             node,
             self.rows,
             self.quote_only,
             self.demand(node).is_some(),
-        )
+        );
+        if self.use_tweet_core && node == Hydrator::Tweet {
+            spec.part = Part::Column(Source::TesTweetForVisibilityCore);
+            spec.call = "tweet_for_visibility_core";
+        }
+        spec
     }
 
     pub(super) fn node_input(&self, node: Hydrator) -> Option<Hydrator> {
@@ -356,6 +535,10 @@ impl Group {
 
     pub(super) fn fields_without_labels(&self) -> &[QueryFields] {
         &self.fields_without_labels
+    }
+
+    pub(super) fn safety_labels(&self) -> &SafetyLabelQuery {
+        &self.safety_labels
     }
 
     pub(super) fn edges(&self) -> &[(Edge, Graph, EdgeDirection, Hydrators)] {
@@ -451,6 +634,19 @@ impl fmt::Display for HydrationPlan {
             if !fields.is_empty() {
                 let fields: Vec<String> = fields.iter().map(|field| format!("{field:?}")).collect();
                 write!(f, " fields: {}", fields.join("|"))?;
+            }
+            let safety_labels = group.safety_labels();
+            if !safety_labels.label_types().is_empty() {
+                let metadata_count = safety_labels.metadata_trigger_mask.count_ones();
+                if metadata_count > 0 {
+                    write!(
+                        f,
+                        " labels: {} (metadata: {metadata_count})",
+                        safety_labels.label_types().len()
+                    )?;
+                } else {
+                    write!(f, " labels: {}", safety_labels.label_types().len())?;
+                }
             }
             for &(_, graph, direction, nodes) in group.edges() {
                 let direction = direction_label(direction);
@@ -659,6 +855,92 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tweet_core_plan_keeps_group_labels_unique_and_aligned_with_node_specs() {
+        let engine = RuleEngine::for_tests_with_tweet_core();
+        for &level in SafetyLevel::VARIANTS {
+            for plan in level_plans(&engine, level) {
+                assert!(plan.reads_tweet() || !plan.uses_tweet_core(), "{level:?}");
+                let labels: Vec<(&str, &str)> = plan.groups().map(Group::label).collect();
+                for (position, group) in plan.groups().enumerate() {
+                    assert!(!labels[..position].contains(&group.label()), "{level:?}");
+                    for node in group.nodes.iter() {
+                        assert_eq!(plan.node_spec(node).label(), group.label(), "{level:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn safety_label_plans_require_non_empty_queries() {
+        use super::SafetyLabelQuery;
+        use crate::hydration::fallback_cache::FallbackCaches;
+        use crate::hydration::sources::InMemorySources;
+        use crate::hydration::{HydrationRequest, Hydrator};
+        use crate::metrics::{Endpoint, Metrics, RequestLevel};
+        use crate::models::{RequestFacts, RetweetMerge};
+        use futures::FutureExt;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::thread;
+
+        fn assert_unconfigured<T>(result: thread::Result<T>) {
+            let err = result.err().expect("expected safety label query panic");
+            let message = err
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| err.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            assert!(
+                message.contains("plans safety labels without a non-empty SafetyLabelQuery"),
+                "unexpected panic message: {message}"
+            );
+        }
+
+        let engine = RuleEngine::for_tests();
+        for &level in SafetyLevel::VARIANTS {
+            for plan in level_plans(&engine, level) {
+                plan.assert_safety_labels_configured();
+            }
+        }
+
+        for node in [
+            Hydrator::TweetSafetyLabels,
+            Hydrator::ReactedToPostSafetyLabels,
+        ] {
+            assert_unconfigured(catch_unwind(move || {
+                HydrationPlan::new(SafetyLevel::TimelineHome, Hydrators::of(node))
+                    .with_safety_labels(SafetyLabelQuery::default(), SafetyLabelQuery::default())
+            }));
+        }
+
+        if cfg!(debug_assertions) {
+            let plan = HydrationPlan::new(
+                SafetyLevel::TimelineHome,
+                Hydrators::of(Hydrator::TweetSafetyLabels),
+            );
+            let caches = FallbackCaches::default();
+            let metrics = Metrics::none().request(
+                Endpoint::FilterTweets,
+                RequestLevel::Named(SafetyLevel::TimelineHome),
+            );
+            assert_unconfigured(
+                AssertUnwindSafe(plan.hydrate(
+                    &InMemorySources::default(),
+                    HydrationRequest::new(
+                        RequestFacts::default(),
+                        Vec::new(),
+                        RetweetMerge::Unmerged,
+                        &caches,
+                        &metrics,
+                    ),
+                ))
+                .catch_unwind()
+                .await,
+            );
         }
     }
 }

@@ -12,6 +12,7 @@ use std::time::Duration;
 use xai_core_entities::entities::{
     ConversationControlArm, GizmoduckUserResult, PureCoreData, UserResponseState,
 };
+use xai_safety_label_store_proto as sls_pb;
 use xai_visibility_filtering::models::FilteredReason;
 
 #[tokio::test(start_paused = true)]
@@ -782,8 +783,11 @@ async fn a_node_failed_for_one_request_author_of_a_repeated_tweet_fails_every_oc
 
 #[tokio::test]
 async fn run_preserves_order_duplicates_unresolved_tweets_and_labels() {
-    let labels = vf_pb::SafetyLabelMap {
-        labels: std::collections::HashMap::from([(999_999, vf_pb::SafetyLabel::default())]),
+    let labels = sls_pb::SafetyLabelMap {
+        labels: std::collections::HashMap::from([(
+            crate::models::SafetyLabelType::REGULATED_GOODS_GAMBLING.0,
+            sls_pb::SafetyLabel::default(),
+        )]),
     };
     let sources = InMemorySources::default()
         .tweet(2, 20)
@@ -823,15 +827,18 @@ async fn run_preserves_order_duplicates_unresolved_tweets_and_labels() {
     assert!(response
         .outcomes
         .iter()
-        .all(|outcome| outcome.safety_labels.is_some()));
-    assert!(!response.outcomes[0]
-        .safety_labels
-        .as_ref()
+        .all(|outcome| response.hydration.safety_labels(outcome.tweet_id).is_some()));
+    assert!(response
+        .hydration
+        .safety_labels(TweetId(2))
         .unwrap()
-        .labels
-        .is_empty());
-    assert!(Arc::ptr_eq(
-        response.outcomes[0].safety_labels.as_ref().unwrap(),
-        response.outcomes[2].safety_labels.as_ref().unwrap()
-    ));
+        .has_label(crate::models::SafetyLabelType::REGULATED_GOODS_GAMBLING));
+    assert_eq!(
+        response
+            .hydration
+            .safety_labels(response.outcomes[0].tweet_id),
+        response
+            .hydration
+            .safety_labels(response.outcomes[2].tweet_id),
+    );
 }

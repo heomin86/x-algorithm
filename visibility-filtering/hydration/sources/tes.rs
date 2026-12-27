@@ -1,22 +1,38 @@
 use super::{
-    all_expired, all_map_expired, source, Backends, BatchAttempt, CallContext, Expired, Input,
-    SourceFetch,
+    all_expired, all_map_expired, hedge_chunks, source, Backends, BatchAttempt, CallContext,
+    Expired, Input, SourceFetch,
 };
+use crate::clients::hedge::{HedgePolicy, NotFoundPolicy};
+use crate::clients::strato;
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
-use crate::hydration::decode::tweet::{pure_core, PureCoreColumn, TweetRowColumn};
+use crate::hydration::decode::tweet::{
+    decode_tweet, decode_tweet_state, pure_core, PureCoreColumn, TweetCoreRowColumn,
+    TweetRowColumn, TweetState,
+};
 use crate::hydration::execute::fall_back;
 use crate::hydration::metrics::record_tweet_states;
-use crate::hydration::tweet_source::{decode_tweet, decode_tweet_state, TweetState};
 use crate::models::{PureCore, TweetFeatures};
 use rustc_hash::FxHashMap;
-use std::time::Duration;
 use xai_core_entities::entities::{ConversationControl, QuotedTweet};
-use xai_strato::Bytes;
+use xai_core_entities::rpc_constants::{RpcConstants, TESRpcConstants};
+use xai_strato::{encode, Bytes, StratoGrpc};
 #[cfg(test)]
 use {super::InMemoryCall, std::collections::HashMap, xai_core_entities::entities::PureCoreData};
 
-const CONVERSATION_CONTROL_HEDGE_DELAY: Duration = Duration::from_millis(10);
-const TWEET_FOR_VISIBILITY_HEDGE_DELAY: Duration = Duration::from_millis(35);
+const TWEET_FOR_VISIBILITY_COLUMN: &str = "tweetypie/federated/tweetForVisibility.Tweet";
+const TWEET_FOR_VISIBILITY_CORE_COLUMN: &str = "tweetypie/federated/tweetForVisibilityCore.Tweet";
+const TWEET_STATE_COLUMN: &str = "tweetypie/federated/tweetState.Tweet";
+
+async fn fetch_tes_column(
+    grpc: &StratoGrpc,
+    column: &str,
+    tweet_ids: &[u64],
+) -> Vec<anyhow::Result<Bytes>> {
+    let keys = tweet_ids
+        .iter()
+        .map(|tweet_id| (column, encode(&(*tweet_id, ()))));
+    strato::fetch_each(grpc, keys, None).await
+}
 
 impl SourceFetch for source::TesPureCoreData {
     const DECIDES_EXISTENCE: bool = true;
@@ -48,35 +64,75 @@ impl SourceFetch for source::TesPureCoreData {
     }
 }
 
+async fn fetch_tweet_column(
+    grpc: &StratoGrpc,
+    hedge: &HedgePolicy,
+    column: &str,
+    input: &Input<'_>,
+) -> Result<RawHydrationBatch<TweetFeatures>, Expired> {
+    hedge_chunks(
+        hedge,
+        input.label,
+        input.keys,
+        TESRpcConstants::max_batch_size(),
+        NotFoundPolicy::Complete,
+        |chunk| async move {
+            let values = fetch_tes_column(grpc, column, chunk).await;
+            let all_expired = all_expired(chunk.len(), &values);
+            BatchAttempt {
+                batch: tweet_batch(chunk, values, decode_tweet),
+                all_expired,
+            }
+        },
+    )
+    .await
+}
+
 impl SourceFetch for source::TesTweetForVisibility {
     const DECIDES_EXISTENCE: bool = true;
     type Key = u64;
     type Reply = RawHydrationBatch<TweetFeatures>;
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
-        let values = backends
-            .tweet_for_visibility_hedge
-            .run_batch(
-                TWEET_FOR_VISIBILITY_HEDGE_DELAY,
-                input.metrics,
-                input.label,
-                input.keys,
-                || async {
-                    let values = backends.tweets.get_tweet_values(input.keys).await;
-                    let all_expired = all_expired(input.keys.len(), &values);
-                    BatchAttempt {
-                        batch: values,
-                        all_expired,
-                    }
-                },
-            )
-            .await
-            .into_result()?;
-        Ok(tweet_batch(input.keys, values, decode_tweet))
+        fetch_tweet_column(
+            &backends.tes_strato,
+            &backends.tweet_for_visibility_hedge,
+            TWEET_FOR_VISIBILITY_COLUMN,
+            input,
+        )
+        .await
     }
 
     fn fall_back(context: &CallContext<'_>, _: &Input<'_>, tweets: Self::Reply) -> Self::Reply {
         fall_back::<TweetRowColumn>(context.metrics.plain(), context.tweet_cache, tweets)
+    }
+
+    #[cfg(test)]
+    type World = HashMap<u64, TweetFeatures>;
+
+    #[cfg(test)]
+    fn in_memory(world: &Self::World, input: &Input<'_>, call: &InMemoryCall<'_>) -> Self::Reply {
+        call.keyed(input.keys, world)
+    }
+}
+
+impl SourceFetch for source::TesTweetForVisibilityCore {
+    const DECIDES_EXISTENCE: bool = true;
+    type Key = u64;
+    type Reply = RawHydrationBatch<TweetFeatures>;
+
+    async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
+        fetch_tweet_column(
+            &backends.tes_strato,
+            &backends.tweet_for_visibility_core_hedge,
+            TWEET_FOR_VISIBILITY_CORE_COLUMN,
+            input,
+        )
+        .await
+    }
+
+    fn fall_back(context: &CallContext<'_>, _: &Input<'_>, tweets: Self::Reply) -> Self::Reply {
+        fall_back::<TweetCoreRowColumn>(context.metrics.plain(), context.tweet_cache, tweets)
     }
 
     #[cfg(test)]
@@ -94,31 +150,18 @@ impl SourceFetch for source::TesConversationControl {
     type Reply = RawHydrationBatch<ConversationControl>;
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
-        let controls = backends
-            .conversation_control_hedge
-            .run_batch(
-                CONVERSATION_CONTROL_HEDGE_DELAY,
-                input.metrics,
-                input.label,
-                input.keys,
-                || async {
-                    let controls = backends
-                        .tes
-                        .get_conversation_controls(input.keys.to_vec())
-                        .await;
-                    let all_expired = all_map_expired(input.keys.iter().copied(), &controls);
-                    BatchAttempt {
-                        batch: controls,
-                        all_expired,
-                    }
-                },
-            )
-            .await
-            .into_result()?;
-        Ok(HydrationBatch::from_results(
-            input.keys.iter().copied(),
-            controls,
-        ))
+        hedge_chunks(
+            &backends.conversation_control_hedge,
+            input.label,
+            input.keys,
+            TESRpcConstants::max_batch_size(),
+            NotFoundPolicy::Complete,
+            |chunk| async move {
+                let controls = backends.tes.get_conversation_controls(chunk.to_vec()).await;
+                BatchAttempt::from_results(chunk.iter().copied(), controls)
+            },
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -161,7 +204,7 @@ impl SourceFetch for source::TesTweetState {
     type Reply = RawHydrationBatch<TweetState>;
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
-        let values = backends.tweets.get_tweet_states(input.keys).await;
+        let values = fetch_tes_column(&backends.tes_strato, TWEET_STATE_COLUMN, input.keys).await;
         if all_expired(input.keys.len(), &values) {
             return Err(Expired);
         }
@@ -201,9 +244,9 @@ fn tweet_batch<V>(
 #[cfg(test)]
 mod tests {
     use crate::hydration::decode::tweet::tweet_fallback_cache;
-    use crate::hydration::execute::tests::{executor, tweet_failed, VIEWER};
     use crate::hydration::fallback_cache::FallbackCaches;
     use crate::hydration::sources::{Fault, InMemorySources, Source};
+    use crate::hydration::test_harness::{executor, tweet_failed, VIEWER};
     use crate::hydration::{Cause, Hydrators, Lookup, Relation, Unresolved};
     use crate::models::{TweetFeatures, TweetId};
     use crate::rules::SafetyLevel;
@@ -741,6 +784,118 @@ mod tests {
         assert_eq!(
             scenario.sources().keys(Source::CommunityModerator),
             [vec![500]]
+        );
+    }
+
+    #[tokio::test]
+    async fn tweet_for_visibility_core_routes_safely_with_shared_fallback_cache_and_verdict_parity()
+    {
+        use crate::hydration::HydrationRequest;
+        use crate::metrics::families::HYDRATOR_REQUESTS;
+        use crate::metrics::{Endpoint, Metrics, RequestLevel};
+        use crate::models::{Evaluation, Placement, RequestFacts, RetweetMerge};
+        use crate::rules::RuleEngine;
+        use xai_visibility_filtering::models::FilteredReason;
+
+        struct Ctx {
+            engine: RuleEngine,
+            caches: FallbackCaches,
+        }
+        impl Ctx {
+            async fn hydrate(
+                &self,
+                level: SafetyLevel,
+                sources: &InMemorySources,
+            ) -> crate::hydration::Hydration {
+                let (endpoint, merge) = if level == SafetyLevel::TimelineHomeHydration {
+                    (Endpoint::EvaluateTweets, RetweetMerge::Merged)
+                } else {
+                    (Endpoint::FilterTweets, RetweetMerge::Unmerged)
+                };
+                let metrics = Metrics::none().request(endpoint, RequestLevel::Named(level));
+                let req = HydrationRequest::new(
+                    RequestFacts::logged_in(VIEWER).with_country("us"),
+                    vec![raw(1, None)],
+                    merge,
+                    &self.caches,
+                    &metrics,
+                );
+                self.engine.plan(level).hydrate(sources, req).await
+            }
+        }
+
+        let (core_lvl, full_lvl) = (
+            SafetyLevel::TimelineHomeHydration,
+            SafetyLevel::TimelineHomeRecommendations,
+        );
+        let mut dmca = TweetFeatures::default();
+        dmca.media.has_media = true;
+        dmca.media.has_uploaded_media = true;
+        dmca.media.has_dmca_media = true;
+        dmca.nsfw.user = true;
+        let world = || {
+            InMemorySources::default()
+                .tweet(1, 10)
+                .tweet_features(1, dmca.clone())
+                .authors(&[10])
+        };
+
+        let batch = [raw(1, None)];
+        let off = executor(world(), core_lvl, Some(VIEWER))
+            .evaluate_with(RuleEngine::for_tests(), &batch)
+            .await
+            .evaluations();
+        let (metrics, recording) = Metrics::recording();
+        let on_s = executor(world(), core_lvl, Some(VIEWER)).metrics(metrics);
+        let on = on_s
+            .evaluate_with(RuleEngine::for_tests_with_tweet_core(), &batch)
+            .await
+            .evaluations();
+        assert_eq!(on, off);
+        assert!(on_s
+            .sources()
+            .keys(Source::TesTweetForVisibility)
+            .is_empty());
+        assert_eq!(
+            on_s.sources().keys(Source::TesTweetForVisibilityCore),
+            [vec![1]]
+        );
+        assert!(recording.take(&HYDRATOR_REQUESTS.family).iter().any(|s| {
+            s.label("backend") == Some("tes")
+                && s.label("call") == Some("tweet_for_visibility_core")
+        }));
+
+        let ctx = Ctx {
+            engine: RuleEngine::for_tests_with_tweet_core(),
+            caches: FallbackCaches {
+                tweets: Some(tweet_fallback_cache(16)),
+                authors: None,
+                pure_core_read_through: true,
+            },
+        };
+        let _ = ctx.hydrate(core_lvl, &world()).await;
+        let broken_full = world().fault(Source::TesTweetForVisibility, Fault::Fails);
+        let miss = ctx.hydrate(full_lvl, &broken_full).await;
+        assert!(miss.tweet(TweetId(1)).and_then(|t| t.candidate()).is_none());
+
+        let live_full = world();
+        let _ = ctx.hydrate(full_lvl, &live_full).await;
+        assert_eq!(live_full.keys(Source::TesTweetForVisibility), [vec![1]]);
+        assert!(live_full.keys(Source::TesTweetForVisibilityCore).is_empty());
+        let _ = ctx.hydrate(core_lvl, &world()).await;
+
+        let rescued = ctx.hydrate(full_lvl, &broken_full).await;
+        let cand = rescued
+            .tweet(TweetId(1))
+            .and_then(|t| t.candidate())
+            .unwrap();
+        assert_eq!(
+            ctx.engine
+                .evaluate(full_lvl, rescued.viewer(), cand, Placement::Standalone),
+            Evaluation::complete(crate::rules::fixtures::dropped(
+                FilteredReason::UnspecifiedReason,
+                "dmca_media/drop/unspecified",
+            ))
         );
     }
 }

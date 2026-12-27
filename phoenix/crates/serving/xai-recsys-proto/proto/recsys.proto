@@ -143,6 +143,8 @@ message GenderAgeCountryTaxonomies {
   uint32 layout_version = 1;
   repeated fixed64 taxonomy_ids = 2;
   repeated float values = 3;
+  repeated fixed64 advertiser_ids = 4;
+  repeated float advertiser_values = 5;
 }
 
 message GenderAgeCountryPost {
@@ -241,6 +243,10 @@ message PredictNextActionsRequest {
   bool returnTeacherembExport = 34;
 
   GenderAgeCountryTaxonomies gender_age_country = 35;
+
+  bytes organic_stream = 36;
+
+  EngagementCounts viewer_surface_engagement_counts = 37;
 }
 
 message ReplyRankingContext {
@@ -325,6 +331,7 @@ message RankingScoreWeights {
   float shareViaDmWeight = 14;
   float shareViaCopyLinkWeight = 15;
   float completionWeight = 16;
+  float completionMinDurationMs = 17;
 }
 
 message PageDecodeResult {
@@ -501,6 +508,9 @@ message CandidateSet {
   DeviceFeature deviceFeature = 5;
 
   optional int64 requestTimestampMs = 6;
+
+  repeated int32 authorEngagementCountsActions = 7;
+  repeated uint32 authorEngagementCountsWindowSecs = 8;
 }
 
 message CandidateDistributionSet {
@@ -1563,6 +1573,8 @@ message UserActionMeta {
   optional uint64 kafka_timestamp_ms = 31;
   optional uint64 playback_progress_bar_watch_time_ms = 32;
   optional uint64 real_watch_time_ms = 33;
+  repeated float served_head_outputs = 34;
+  optional uint32 served_head_layout = 35;
 }
 
 message TweetInfo {
@@ -1646,6 +1658,7 @@ message TweetInfo {
   uint64 click_count = 76;
   uint64 view_count_on_home = 77;
   ReplyCandidateFeatures reply_candidate_features = 78;
+  bytes author_engagement_counts_flat = 79;
 }
 
 message ReplyCandidateFeatures {
@@ -1951,6 +1964,20 @@ message AdInfo {
   GenderAgeCountryPost gender_age_country = 40;
 
   repeated bytes dpa_product_sids = 41;
+
+  EngagementCounts ad_surface_engagement_counts = 42;
+
+  EngagementCounts viewer_taxonomy_engagement_counts = 43;
+
+  EngagementCounts card_type_engagement_counts = 44;
+
+  EngagementCounts objective_engagement_counts = 45;
+
+  EngagementCounts viewer_card_type_engagement_counts = 46;
+
+  EngagementCounts viewer_objective_engagement_counts = 47;
+
+  EngagementCounts viewer_campaign_engagement_counts = 48;
 }
 
 message AdTargeting {
@@ -2188,8 +2215,13 @@ enum UserActionAggregationType {
   IMMERSIVE_LONG_DWELL_HOME_POSITIVES = 39;
   IMMERSIVE_LONG_DWELL_GALLERY_3S_VIEWER_AUTHOR = 40;
   DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED = 41;
+  DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_RECENT_DWELL = 42;
   IMMERSIVE_HOME_POSITIVES_PROFILE_VISIT = 44;
   IMMERSIVE_HOME_POSITIVES_WATCH_TIME = 45;
+  IMMERSIVE_WATCH_TIME_FILL = 46;
+  IMMERSIVE_WATCH_TIME_IMMERSIVE_FIRST = 47;
+  DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_FT_HISTORY = 48;
+  IMMERSIVE_HOME_POSITIVES_WATCH_TIME_LATE_FAV = 49;
   reserved 33, 35;
 }
 
@@ -2199,7 +2231,8 @@ message UserActionAggregationResponse {
   repeated UserActionAggregationType aggregation_types = 3;
   repeated bytes columnar_sequences = 4;
   repeated RawHistoryInfo raw_histories = 5;
-  repeated ViewedPosts viewed_posts = 6;
+  repeated bytes organic_streams = 7;
+  reserved 6;
 }
 
 message ViewedPosts {
@@ -2265,6 +2298,9 @@ enum UaasProductSurface {
 }
 
 message FetchAggregatedUserActionRequest {
+  reserved 9, 10;
+  reserved "include_semantic_ids", "use_sequence_cache";
+
   int64 user_id = 1;
   uint32 window_time_ms = 2;
   UserActionAggregationType aggregation_type = 3;
@@ -2273,6 +2309,12 @@ message FetchAggregatedUserActionRequest {
   ResponseFormat response_format = 6;
   optional int64 request_id = 7;
   optional uint64 seed_post_id = 8;
+  repeated ClientVideoWatch client_video_watches = 11;
+}
+
+message ClientVideoWatch {
+  fixed64 tweet_id = 1;
+  fixed32 watch_time_ms = 2;
 }
 
 message FetchAggregatedUserActionRequests {

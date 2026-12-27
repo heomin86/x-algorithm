@@ -7,8 +7,8 @@ use crate::hydration::{
 use crate::metrics::{Endpoint, Metrics, RequestLevel, RequestMetrics};
 use crate::models::{
     ClientCapability, Evaluation, PlacedCandidate, PostCandidate, RawCandidate, ReactionContext,
-    RequestFacts, RequestViewer, RetweetMerge, SafetyLabelType, TweetFeatures, TweetId,
-    ViewerFeatures,
+    RequestFacts, RequestViewer, RetweetMerge, SafetyLabelMap, SafetyLabelType, TweetFeatures,
+    TweetId, ViewerFeatures,
 };
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{NoTrace, PostBatch, PostEvaluation, PostEvaluator, PostObserver};
@@ -18,6 +18,7 @@ use std::sync::Arc;
 use tonic::{Request, Status};
 use vf_pb::tweet_evaluation::Outcome;
 use xai_core_entities::entities::{GizmoduckUser, GizmoduckUserResult, Safety, UserResponseState};
+use xai_safety_label_store_proto as sls_pb;
 use xai_twittercontext_proto::TwitterContextViewer;
 use xai_visibility_filtering_proto as vf_pb;
 
@@ -45,9 +46,9 @@ pub(crate) fn reaction_to(reacted_to_post_id: u64, reacted_to_user_id: u64) -> T
     }
 }
 
-pub(crate) fn label_map(label: SafetyLabelType) -> vf_pb::SafetyLabelMap {
-    vf_pb::SafetyLabelMap {
-        labels: HashMap::from([(label.0, vf_pb::SafetyLabel::default())]),
+pub(crate) fn label_map(label: SafetyLabelType) -> sls_pb::SafetyLabelMap {
+    sls_pb::SafetyLabelMap {
+        labels: HashMap::from([(label.0, sls_pb::SafetyLabel::default())]),
     }
 }
 
@@ -80,7 +81,7 @@ pub(crate) struct Scenario<S> {
 pub(crate) struct InRequestOrder {
     pub(crate) viewer_features: ViewerFeatures,
     pub(crate) candidates: Vec<PostCandidate>,
-    pub(crate) safety_labels: HashMap<TweetId, Arc<vf_pb::SafetyLabelMap>>,
+    pub(crate) safety_labels: HashMap<TweetId, SafetyLabelMap>,
     pub(crate) failed_ids: HashSet<TweetId>,
     pub(crate) unresolved: HashMap<TweetId, Unresolved>,
     pub(crate) failed_nodes: Vec<Result<Hydrators, Unresolved>>,
@@ -88,6 +89,7 @@ pub(crate) struct InRequestOrder {
 
 pub(crate) struct Evaluated {
     pub(crate) outcomes: Vec<PostEvaluation>,
+    pub(crate) hydration: Hydration,
 }
 
 impl Evaluated {
@@ -195,10 +197,13 @@ impl<S: Sources + 'static> Scenario<S> {
         let sources = Arc::clone(&self.sources) as Arc<dyn Sources>;
         let caches = Arc::clone(&self.fallback_caches);
         let post_evaluator = PostEvaluator::new(sources, rule_engine, caches, self.metrics.clone());
-        let (_, outcomes) = post_evaluator
+        let (hydrated, outcomes) = post_evaluator
             .run(self.request(raw), &self.request_metrics(), observer)
             .await;
-        Evaluated { outcomes }
+        Evaluated {
+            outcomes,
+            hydration: hydrated.into_hydration(),
+        }
     }
 
     fn request_metrics(&self) -> RequestMetrics {
@@ -314,7 +319,7 @@ impl InRequestOrder {
                 .filter_map(|(_, tweet)| tweet.candidate().cloned())
                 .collect(),
             safety_labels: tweets()
-                .filter_map(|(id, tweet)| Some((id, Arc::clone(tweet.safety_labels()?))))
+                .filter_map(|(id, tweet)| Some((id, tweet.safety_labels()?.clone())))
                 .collect(),
             failed_ids: tweets()
                 .filter(|(_, tweet)| {

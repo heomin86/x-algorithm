@@ -1,6 +1,5 @@
 pub mod batch;
-pub(crate) mod community_source;
-mod decode;
+pub(crate) mod decode;
 pub(crate) mod demand;
 pub(crate) mod execute;
 pub(crate) mod fallback_cache;
@@ -12,12 +11,13 @@ pub(crate) mod plan;
 mod relation;
 pub(crate) mod sources;
 mod store;
-pub mod tweet_source;
+#[cfg(test)]
+mod test_harness;
 
 use crate::metrics::RequestMetrics;
 use crate::models::{
     AuthorId, Deletion, EdgeSet, Evaluation, PostCandidate, RawCandidate, RequestFacts,
-    RetweetMerge, TweetId, UserCandidate, UserEntity, ViewerFeatures,
+    RetweetMerge, SafetyLabelMap, TweetId, UserCandidate, UserEntity, ViewerFeatures,
 };
 pub(crate) use decode::author::AuthorNotFound;
 pub(crate) use decode::author::fallback_cache as author_fallback_cache;
@@ -51,14 +51,12 @@ pub(crate) fn fetchers_matching_stake(pred: impl Fn(Stake) -> bool) -> Vec<Fetch
     }
     fetchers
 }
-pub(crate) use plan::HydrationPlan;
+pub(crate) use plan::{HydrationPlan, SafetyLabelQuery};
 #[cfg(test)]
 pub(crate) use relation::Relation;
 use rustc_hash::FxHashMap;
-use std::sync::Arc;
 use std::time::Duration;
 use strum::VariantArray;
-use xai_visibility_filtering_proto as vf_pb;
 
 pub(crate) const HYDRATION_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_CALLER_BUDGET: Duration = Duration::from_secs(1);
@@ -197,6 +195,10 @@ impl Hydration {
         self.tweets.get(&id)
     }
 
+    pub(crate) fn safety_labels(&self, id: TweetId) -> Option<&SafetyLabelMap> {
+        self.tweet(id).and_then(HydratedTweet::safety_labels)
+    }
+
     pub(crate) fn user(&self, id: AuthorId) -> Option<&HydratedUser> {
         self.users.get(&id)
     }
@@ -258,12 +260,12 @@ impl Hydration {
 pub(crate) enum HydratedTweet {
     Resolved {
         candidate: PostCandidate,
-        safety_labels: Option<Arc<vf_pb::SafetyLabelMap>>,
+        has_safety_labels: bool,
     },
     Unresolved {
         reason: Unresolved,
         deletion: Option<Deletion>,
-        safety_labels: Option<Arc<vf_pb::SafetyLabelMap>>,
+        safety_labels: Option<SafetyLabelMap>,
     },
 }
 
@@ -322,11 +324,13 @@ impl HydratedTweet {
             .map(TweetId)
     }
 
-    pub(crate) fn safety_labels(&self) -> Option<&Arc<vf_pb::SafetyLabelMap>> {
+    pub(crate) fn safety_labels(&self) -> Option<&SafetyLabelMap> {
         match self {
-            Self::Resolved { safety_labels, .. } | Self::Unresolved { safety_labels, .. } => {
-                safety_labels.as_ref()
-            }
+            Self::Resolved {
+                candidate,
+                has_safety_labels,
+            } => has_safety_labels.then_some(&candidate.post.safety_labels),
+            Self::Unresolved { safety_labels, .. } => safety_labels.as_ref(),
         }
     }
 }
