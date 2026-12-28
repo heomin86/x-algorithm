@@ -17,14 +17,48 @@ count = len(commits)
 per_file = re.findall(r'^## (\S+): (\d+) param changes', report, re.M)
 param_changes = sum(int(n) for _, n in per_file)
 changed_files = [f"{f.split('/')[0]} {n}개" for f, n in per_file if int(n)]
-weight_lines = [l for l in report.splitlines() if l.endswith('[WEIGHT]')]
+
+def pick(items, limit):
+    """Join up to limit items, dropping repeats and saying how many were left out."""
+    items = list(dict.fromkeys(items))
+    more = f" 외 {len(items) - limit}개" if len(items) > limit else ""
+    return "; ".join(items[:limit]) + more
+
+def short(value):
+    """Lists can run over several lines in the report, and addresses are long: the page body has them in full."""
+    return "(긴 값)" if len(value) > 40 or value.endswith('[') else value
+
+# "- Name: old -> new" lines sit only in the param sections of the report.
+groups = {k: [] for k in ("점수", "켜짐", "꺼짐", "켜진 채 추가", "꺼진 채 추가", "값 변경", "그 밖에 추가", "없어짐")}
+count_only = ("그 밖에 추가", "없어짐")
+in_params = False
+for line in report.splitlines():
+    if line.startswith('## '):
+        in_params = bool(re.match(r'## \S+: \d+ param changes', line))
+    m = re.match(r'- (\w+): (.*?) -> (.*)$', line) if in_params else None
+    if not m:
+        continue
+    name, before, after = m.groups()
+    if after.endswith(' [WEIGHT]'):
+        groups["점수"].append(f"{name}: {before} -> {after[:-len(' [WEIGHT]')]}")
+    elif after == '∅':
+        groups["없어짐"].append(name)
+    elif after == 'true':
+        groups["켜진 채 추가" if before == '∅' else "켜짐"].append(name)
+    elif after == 'false':
+        groups["꺼진 채 추가" if before == '∅' else "꺼짐"].append(name)
+    elif before == '∅':
+        groups["그 밖에 추가"].append(name)
+    else:
+        groups["값 변경"].append(f"{name}: {short(before)} -> {short(after)}")
 
 title = f"커밋 {count}건 · 파라미터 {param_changes}개 변경 · {latest_msg[:60]}"
 summary = f"새 커밋 {count}건, 파라미터 변경 {param_changes}개"
 if changed_files:
     summary += " (" + ", ".join(changed_files) + ")"
-if weight_lines:
-    summary += " | " + "; ".join(l[2:].replace(' [WEIGHT]', '') for l in weight_lines[:8])
+for label, items in groups.items():
+    if items:
+        summary += f" | {label} {len(set(items))}개" if label in count_only else f" | {label}: {pick(items, 8)}"
 url = (f"https://github.com/xai-org/x-algorithm/commit/{latest_sha}" if count == 1
        else f"https://github.com/xai-org/x-algorithm/compare/{old[:12]}...{new[:12]}")
 
