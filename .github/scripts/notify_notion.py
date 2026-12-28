@@ -28,17 +28,27 @@ def short(value):
     """Lists can run over several lines in the report, and addresses are long: the page body has them in full."""
     return "(긴 값)" if len(value) > 40 or value.endswith('[') else value
 
-# "- Name: old -> new" lines sit only in the param sections of the report.
+# "- Name: old -> new" entries sit only in the param sections; list defaults can span lines.
 groups = {k: [] for k in ("점수", "켜짐", "꺼짐", "켜진 채 추가", "꺼진 채 추가", "값 변경", "그 밖에 추가", "없어짐")}
 count_only = ("그 밖에 추가", "없어짐")
 in_params = False
-for line in report.splitlines():
+entries, current = [], None
+for line in report.splitlines() + ['## ']:
+    if line.startswith('## ') or (in_params and re.match(r'- \w+: ', line)):
+        if current:
+            entries.append('\n'.join(current))
+        current = None
     if line.startswith('## '):
         in_params = bool(re.match(r'## \S+: \d+ param changes', line))
-    m = re.match(r'- (\w+): (.*?) -> (.*)$', line) if in_params else None
+    elif in_params and re.match(r'- \w+: ', line):
+        current = [line]
+    elif current is not None:
+        current.append(line)
+for entry in entries:
+    m = re.match(r'- (\w+): (.*?) -> (.*)\Z', entry, re.S)
     if not m:
         continue
-    name, before, after = m.groups()
+    name, before, after = (s.strip() for s in m.groups())
     if after.endswith(' [WEIGHT]'):
         groups["점수"].append(f"{name}: {before} -> {after[:-len(' [WEIGHT]')]}")
     elif after == '∅':
@@ -52,13 +62,20 @@ for line in report.splitlines():
     else:
         groups["값 변경"].append(f"{name}: {short(before)} -> {short(after)}")
 
+def build_summary(detailed):
+    text = f"새 커밋 {count}건, 파라미터 변경 {param_changes}개"
+    if changed_files:
+        text += " (" + ", ".join(changed_files) + ")"
+    for label, items in groups.items():
+        if items:
+            text += f" | {label} {len(set(items))}개" if (not detailed) or label in count_only else f" | {label}: {pick(items, 8)}"
+    return text
+
 title = f"커밋 {count}건 · 파라미터 {param_changes}개 변경 · {latest_msg[:60]}"
-summary = f"새 커밋 {count}건, 파라미터 변경 {param_changes}개"
-if changed_files:
-    summary += " (" + ", ".join(changed_files) + ")"
-for label, items in groups.items():
-    if items:
-        summary += f" | {label} {len(set(items))}개" if label in count_only else f" | {label}: {pick(items, 8)}"
+summary = build_summary(True)
+if len(summary) > 1900:
+    summary = build_summary(False)
+summary = summary[:1900]
 url = (f"https://github.com/xai-org/x-algorithm/commit/{latest_sha}" if count == 1
        else f"https://github.com/xai-org/x-algorithm/compare/{old[:12]}...{new[:12]}")
 
@@ -74,7 +91,7 @@ payload = {
         "링크": {"url": url},
         "SHA": {"rich_text": [{"text": {"content": latest_sha[:12]}}]},
         "가중치 변경": {"checkbox": param_changes > 0},
-        "변경 요약": {"rich_text": [{"text": {"content": summary[:1900]}}]},
+        "변경 요약": {"rich_text": [{"text": {"content": summary}}]},
         "상태": {"select": {"name": "새 커밋"}},
     },
     "children": children,
